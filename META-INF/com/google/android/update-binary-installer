@@ -1,0 +1,849 @@
+#!/sbin/sh
+# CKG-Installer (ANI) — Modular 5-Phase Installer Orchestrator
+# Reads AROMA wizard selections from ${AROMA_TMP:-/tmp/aroma}/fw.prop and kernel.prop,
+# then dispatches modular scripts in images/fw/, images/kernel/, and images/OS/.
+
+API="$1"
+OUTFD="$2"
+ZIPFILE="$3"
+AROMA_STATE="${AROMA_TMP:-/tmp/aroma}"
+WORK_TMP="${TMPDIR:-/tmp}/ckg_work"
+BY_NAME="/dev/block/bootdevice/by-name"
+
+if [ -z "$ANI_BUSYBOX" ] || [ ! -x "$ANI_BUSYBOX" ]; then
+  if [ -x /sbin/busybox ]; then
+    ANI_BUSYBOX="/sbin/busybox"
+  elif command -v busybox >/dev/null 2>&1; then
+    ANI_BUSYBOX="$(command -v busybox)"
+  fi
+fi
+
+ui_print() {
+  if [ -n "$OUTFD" ] && [ "$OUTFD" != "1" ] && [ -e "/proc/self/fd/$OUTFD" ]; then
+    printf 'ui_print %s\nui_print\n' "$1" >&"$OUTFD" 2>/dev/null && return 0
+  fi
+  echo "$1"
+}
+
+ckg_log() {
+  _msg="$1"
+  printf '%s\n' "$_msg" >> /tmp/ckg_install.log 2>/dev/null || true
+  if [ -d /cache ] && [ -w /cache ]; then
+    printf '%s\n' "$_msg" >> /cache/ckg_install.log 2>/dev/null || true
+  fi
+}
+
+set_progress() {
+  if [ -n "$OUTFD" ] && [ "$OUTFD" != "1" ] && [ -e "/proc/self/fd/$OUTFD" ]; then
+    printf 'set_progress %s\n' "$1" >&"$OUTFD" 2>/dev/null || true
+  fi
+}
+
+set_phase() {
+  if [ -n "$OUTFD" ] && [ "$OUTFD" != "1" ] && [ -e "/proc/self/fd/$OUTFD" ]; then
+    printf 'phase %s %s\n' "$1" "$2" >&"$OUTFD" 2>/dev/null || true
+  fi
+}
+
+read_prop() {
+  prop_file="$1"
+  prop_key="$2"
+  [ -f "$prop_file" ] || return 1
+  sed -n "s/^${prop_key}=//p" "$prop_file" | head -n 1 | tr -d '\r'
+}
+
+zip_index_init() {
+  ZIP_INDEX="$WORK_TMP/zip_list.txt"
+  if [ ! -f "$ZIP_INDEX" ]; then
+    mkdir -p "$WORK_TMP"
+    bb_run unzip -l "$ZIPFILE" > "$ZIP_INDEX" 2>/dev/null || rm -f "$ZIP_INDEX"
+  fi
+}
+
+zip_has_entry() {
+  entry_path="$1"
+  zip_index_init
+  if [ -s "$ZIP_INDEX" ]; then
+    awk -v target="$entry_path" '$NF == target { found=1; exit } END { exit !found }' "$ZIP_INDEX" 2>/dev/null && return 0
+  fi
+  bb_run unzip -l "$ZIPFILE" "$entry_path" >/dev/null 2>&1
+}
+
+zip_entry_size() {
+  entry_path="$1"
+  zip_index_init
+  if [ -s "$ZIP_INDEX" ]; then
+    awk -v target="$entry_path" '$NF == target && $1 ~ /^[0-9]+$/ { print $1; exit }' "$ZIP_INDEX" 2>/dev/null
+  fi
+}
+
+bb_run() {
+  if [ -n "$ANI_BUSYBOX" ] && [ -x "$ANI_BUSYBOX" ]; then
+    "$ANI_BUSYBOX" "$@"
+  else
+    "$@"
+  fi
+}
+
+DD_IFLAG=""
+DD_CONV=""
+init_dd_flags() {
+  if bb_run dd iflag=fullblock count=0 </dev/null >/dev/null 2>&1; then
+    DD_IFLAG="iflag=fullblock"
+  fi
+  dd_probe="$WORK_TMP/dd_probe"
+  if bb_run dd conv=fsync count=0 </dev/null of="$dd_probe" >/dev/null 2>&1; then
+    DD_CONV="conv=fsync"
+  fi
+  rm -f "$dd_probe"
+}
+
+resolve_block_node() {
+  part_name="$1"
+  case "$part_name" in
+    /*)
+      if [ -e "$part_name" ]; then
+        printf '%s\n' "$part_name"
+        return 0
+      fi
+      part_name="$(basename "$part_name")"
+      ;;
+  esac
+  if [ -e "$BY_NAME/$part_name" ]; then
+    printf '%s\n' "$BY_NAME/$part_name"
+  elif [ -e "/dev/block/by-name/$part_name" ]; then
+    printf '%s\n' "/dev/block/by-name/$part_name"
+  else
+    printf '%s\n' "$BY_NAME/$part_name"
+  fi
+}
+
+find_tool() {
+  for tool_bin in "$@"; do
+    if command -v "$tool_bin" >/dev/null 2>&1 || [ -x "$tool_bin" ]; then
+      printf '%s\n' "$tool_bin"
+      return 0
+    fi
+  done
+  return 1
+}
+
+unmap_dm_name() {
+  dm_target="$1"
+  [ -n "$dm_target" ] || return 1
+
+  tool_bin="$(find_tool dmctl /sbin/dmctl /system/bin/dmctl /vendor/bin/dmctl)" && \
+    "$tool_bin" delete "$dm_target" >/dev/null 2>&1 && return 0
+
+  tool_bin="$(find_tool lptools /sbin/lptools /system/bin/lptools /vendor/bin/lptools /sbin/lptools_static)" && \
+    "$tool_bin" unmap "$dm_target" >/dev/null 2>&1 && return 0
+
+  tool_bin="$(find_tool dmsetup /sbin/dmsetup /system/bin/dmsetup)" && \
+    "$tool_bin" remove "$dm_target" >/dev/null 2>&1 && return 0
+
+  return 1
+}
+
+remap_super_partitions() {
+  super_blk="$1"
+  lptools_bin="$(find_tool lptools /sbin/lptools /system/bin/lptools /vendor/bin/lptools /sbin/lptools_static)" || return 0
+  lpdump_bin="$(find_tool lpdump /sbin/lpdump /system/bin/lpdump /vendor/bin/lpdump || true)"
+
+  ui_print "  -> Re-mapping dynamic partitions on super..."
+  part_list=""
+  if [ -n "$lpdump_bin" ]; then
+    part_list="$("$lpdump_bin" "$super_blk" 2>/dev/null | bb_run awk '
+      /^Slot [0-9]+:/ { if (seen_slot) exit; seen_slot=1; next }
+      /^[[:space:]]*Name:[[:space:]]*/ { cur=$2; next }
+      /^[[:space:]]*[0-9]+ \.\. [0-9]+ linear / { if (cur != "") { print cur; cur="" } }
+    ')"
+  fi
+
+  if [ -z "$part_list" ]; then
+    slot_suf="$(getprop ro.boot.slot_suffix 2>/dev/null || /system/bin/getprop ro.boot.slot_suffix 2>/dev/null || printf '%s' '_a')"
+    for p in odm product system system_dlkm system_ext vendor vendor_dlkm mi_ext; do
+      part_list="${part_list} ${p}${slot_suf}"
+    done
+  fi
+
+  mapped_cnt=0
+  for part_name in $part_list; do
+    if "$lptools_bin" map "$part_name" >/dev/null 2>&1; then
+      mapped_cnt=$((mapped_cnt + 1))
+      dm_node="$(bb_run readlink -f "/dev/block/mapper/$part_name" 2>/dev/null || true)"
+      if [ -n "$dm_node" ] && [ -e "$dm_node" ]; then
+        base_name="${part_name%_a}"
+        base_name="${base_name%_b}"
+        for dir in "$BY_NAME" /dev/block/by-name; do
+          link_path="$dir/$base_name"
+          if [ -L "$link_path" ]; then
+            cur_target="$(readlink "$link_path" 2>/dev/null || true)"
+            case "$cur_target" in
+              /dev/block/dm-*|/dev/block/mapper/*)
+                ln -sf "$dm_node" "$link_path" 2>/dev/null || true
+                ;;
+            esac
+          fi
+        done
+      fi
+    fi
+  done
+  ckg_log "remap_super_partitions: super=$super_blk mapped=$mapped_cnt"
+}
+
+prepare_super_target() {
+  super_blk="$1"
+  ui_print "  -> Unmounting & unmapping logical partitions on super..."
+
+  super_real="$(bb_run readlink -f "$super_blk" 2>/dev/null || printf '%s' "$super_blk")"
+  super_base="$(basename "$super_real")"
+  super_dms=" $super_base "
+
+  # 1. Discover dm-* devices whose slave chain points to super (never touch userdata)
+  for _pass in 1 2; do
+    for dm_sys in /sys/block/dm-*; do
+      [ -d "$dm_sys/slaves" ] || continue
+      dm_dev="$(basename "$dm_sys")"
+      is_super_dm=0
+      for slave_path in "$dm_sys/slaves/"*; do
+        [ -e "$slave_path" ] || continue
+        slave_name="$(basename "$slave_path")"
+        case "$super_dms" in
+          *" $slave_name "*) is_super_dm=1; break ;;
+        esac
+      done
+      [ "$is_super_dm" -eq 1 ] || continue
+      case "$super_dms" in
+        *" $dm_dev "*) ;;
+        *) super_dms="${super_dms}${dm_dev} " ;;
+      esac
+    done
+  done
+
+  # 2. Unmount ONLY filesystems backed by super/dm-super (never touch recovery tmpfs/overlay)
+  if [ -r /proc/mounts ]; then
+    cp /proc/mounts "$WORK_TMP/mounts.tmp" 2>/dev/null || true
+    if [ -r "$WORK_TMP/mounts.tmp" ]; then
+      while read -r m_dev m_dir _rest; do
+        case "$m_dir" in
+          /|/data*|/sdcard*|/storage*|/cache*|/persist*|/tmp*|/dev*|/proc*|/sys*|/apex*) continue ;;
+        esac
+        should_umount=0
+        case "$m_dev" in
+          /dev/block/dm-*)
+            m_base="$(basename "$m_dev")"
+            case "$super_dms" in
+              *" $m_base "*) should_umount=1 ;;
+            esac
+            ;;
+          /dev/block/mapper/*)
+            m_real="$(bb_run readlink -f "$m_dev" 2>/dev/null || true)"
+            m_base="$(basename "$m_real")"
+            case "$super_dms" in
+              *" $m_base "*) should_umount=1 ;;
+            esac
+            ;;
+          /dev/block/*/by-name/system*|/dev/block/*/by-name/vendor*|/dev/block/*/by-name/product*|/dev/block/*/by-name/odm*|/dev/block/*/by-name/system_ext*|/dev/block/*/by-name/mi_ext*)
+            should_umount=1
+            ;;
+        esac
+        if [ "$should_umount" -eq 1 ]; then
+          bb_run umount "$m_dir" 2>/dev/null || bb_run umount -l "$m_dir" 2>/dev/null || true
+        fi
+      done < "$WORK_TMP/mounts.tmp"
+    fi
+  fi
+
+  # 3. Unmap super-backed dm-* devices via dmctl / lptools / dmsetup (2 passes for stacked targets)
+  dm_found=0
+  dm_unmapped=0
+  for _pass in 1 2; do
+    for dm_sys in /sys/block/dm-*; do
+      [ -d "$dm_sys" ] || continue
+      dm_dev="$(basename "$dm_sys")"
+      case "$super_dms" in
+        *" $dm_dev "*) ;;
+        *) continue ;;
+      esac
+      dm_name=""
+      [ -r "$dm_sys/dm/name" ] && dm_name="$(cat "$dm_sys/dm/name" 2>/dev/null)"
+      case "$dm_name" in
+        ""|*userdata*|*metadata*) continue ;;
+      esac
+      [ "$_pass" -eq 1 ] && dm_found=$((dm_found + 1))
+      if unmap_dm_name "$dm_name"; then
+        dm_unmapped=$((dm_unmapped + 1))
+      fi
+    done
+  done
+  ckg_log "prepare_super_target: super=$super_base dm_found=$dm_found dm_unmapped=$dm_unmapped"
+
+  sync
+  bb_run blockdev --flushbufs "$super_blk" 2>/dev/null || true
+  if [ -w /proc/sys/vm/drop_caches ]; then
+    echo 1 > /proc/sys/vm/drop_caches 2>/dev/null || true
+  fi
+}
+
+flash_raw_partition() {
+  zip_entry="$1"
+  part_name="$2"
+  prog_start="${3:-}"
+  prog_end="${4:-}"
+  target_blk="$(resolve_block_node "$part_name")"
+
+  if ! zip_has_entry "$zip_entry"; then
+    ui_print "  [SKIP] $zip_entry not found in package"
+    return 0
+  fi
+
+  if [ "${ANI_DRY_RUN:-0}" = "1" ]; then
+    ui_print "  [DRY-RUN] $zip_entry -> $target_blk"
+    return 0
+  fi
+
+  if [ ! -e "$target_blk" ]; then
+    ui_print "  ! Partition node missing: $target_blk"
+    return 1
+  fi
+
+  part_base="$(basename "$part_name")"
+  if [ "$part_base" = "super" ]; then
+    prepare_super_target "$target_blk"
+  fi
+
+  ui_print "  -> Flashing $part_base..."
+  ckg_log "flash_raw_partition start: $zip_entry -> $target_blk"
+  mkdir -p "$WORK_TMP"
+  unzip_rc_file="$WORK_TMP/unzip.rc"
+  unzip_err_file="$WORK_TMP/unzip.err"
+  dd_err_file="$WORK_TMP/dd.err"
+  rm -f "$unzip_rc_file" "$unzip_err_file" "$dd_err_file"
+
+  use_fd8=0
+  if [ "$OUTFD" = "9" ]; then
+    use_fd8=1
+    if ! exec 8>"$target_blk"; then
+      ui_print "  ! Failed opening block device: $target_blk"
+      return 1
+    fi
+  else
+    if ! exec 9>"$target_blk"; then
+      ui_print "  ! Failed opening block device: $target_blk"
+      return 1
+    fi
+  fi
+
+  expected_size="$(zip_entry_size "$zip_entry")"
+  if [ "$expected_size" = "4294967295" ] && [ -b "$target_blk" ]; then
+    blk_size="$(bb_run blockdev --getsize64 "$target_blk" 2>/dev/null || true)"
+    [ -n "$blk_size" ] && [ "$blk_size" -gt 0 ] 2>/dev/null && expected_size="$blk_size"
+  fi
+  chunk_mb=16
+  total_mb=0
+  if [ -n "$expected_size" ] && [ "$expected_size" -gt 0 ] 2>/dev/null; then
+    total_mb=$(( (expected_size + 1048575) / 1048576 ))
+  fi
+
+  # Stream in bounded 16 MiB chunks with fsync + periodic page-cache drop to prevent
+  # dirty-page OOM / watchdog resets during multi-GB writes like super.img.
+  # Must use BusyBox unzip (recovery's ziptool buffers entire multi-GB entries in RAM and OOMs).
+  (
+    bb_run unzip -p "$ZIPFILE" "$zip_entry" 2>"$unzip_err_file"
+    echo $? > "$unzip_rc_file"
+  ) | {
+    chunk_idx=0
+    write_failed=0
+    while true; do
+      if [ "$use_fd8" -eq 1 ]; then
+        bb_run dd $DD_IFLAG bs=1048576 count="$chunk_mb" $DD_CONV >&8 2>"$dd_err_file"
+      else
+        bb_run dd $DD_IFLAG bs=1048576 count="$chunk_mb" $DD_CONV >&9 2>"$dd_err_file"
+      fi
+      dd_rc=$?
+      if [ "$dd_rc" -ne 0 ]; then
+        write_failed=1
+        break
+      fi
+      if grep -q '^0+0 records out' "$dd_err_file" 2>/dev/null; then
+        break
+      fi
+      chunk_idx=$((chunk_idx + 1))
+      [ -z "$DD_CONV" ] && sync
+      if [ "$total_mb" -ge 128 ] && [ $((chunk_idx % 32)) -eq 0 ] && [ -w /proc/sys/vm/drop_caches ]; then
+        echo 1 > /proc/sys/vm/drop_caches 2>/dev/null || true
+      fi
+      if [ -n "$prog_start" ] && [ -n "$prog_end" ] && [ "$total_mb" -gt 0 ]; then
+        done_mb=$((chunk_idx * chunk_mb))
+        [ "$done_mb" -gt "$total_mb" ] && done_mb="$total_mb"
+        cur_pct=$((prog_start + (done_mb * (prog_end - prog_start)) / total_mb))
+        [ "$cur_pct" -gt "$prog_end" ] && cur_pct="$prog_end"
+        [ "$cur_pct" -gt 99 ] && cur_pct=99
+        set_progress "0.$(printf '%02d' "$cur_pct")"
+      fi
+    done
+    [ "$write_failed" -eq 0 ] && [ "$chunk_idx" -gt 0 ]
+  }
+  pipe_rc=$?
+  if [ "$use_fd8" -eq 1 ]; then
+    exec 8>&-
+  else
+    exec 9>&-
+  fi
+  ckg_log "flash_raw_partition end: $zip_entry pipe_rc=$pipe_rc unzip_rc=$(cat "$unzip_rc_file" 2>/dev/null)"
+
+  unzip_rc="$(cat "$unzip_rc_file" 2>/dev/null)"
+  if [ "$pipe_rc" -ne 0 ] || [ "${unzip_rc:-1}" -ne 0 ]; then
+    ui_print "  ! Failed flashing $zip_entry -> $target_blk (unzip=${unzip_rc:-?}, write=${pipe_rc})"
+    [ -s "$unzip_err_file" ] && ui_print "  ! unzip: $(head -n 1 "$unzip_err_file")"
+    [ -s "$dd_err_file" ] && ui_print "  ! dd: $(tail -n 1 "$dd_err_file")"
+    rm -f "$unzip_rc_file" "$unzip_err_file" "$dd_err_file"
+    return 1
+  fi
+
+  rm -f "$unzip_rc_file" "$unzip_err_file" "$dd_err_file"
+  sync
+  bb_run blockdev --flushbufs "$target_blk" 2>/dev/null || true
+  if [ "$total_mb" -ge 128 ] && [ -w /proc/sys/vm/drop_caches ]; then
+    echo 1 > /proc/sys/vm/drop_caches 2>/dev/null || true
+  fi
+  if [ "$part_base" = "super" ]; then
+    remap_super_partitions "$target_blk"
+  fi
+  return 0
+}
+
+unmap_dm_slaves_of() {
+  base_blk="$1"
+  base_real="$(bb_run readlink -f "$base_blk" 2>/dev/null || printf '%s' "$base_blk")"
+  base_name="$(basename "$base_real")"
+  for dm_sys in /sys/block/dm-*; do
+    [ -e "$dm_sys/slaves/$base_name" ] || continue
+    dm_dev="$(basename "$dm_sys")"
+    dm_name=""
+    [ -r "$dm_sys/dm/name" ] && dm_name="$(cat "$dm_sys/dm/name" 2>/dev/null)"
+    [ -n "$dm_name" ] || continue
+    if [ -r /proc/mounts ]; then
+      cp /proc/mounts "$WORK_TMP/mounts.tmp" 2>/dev/null || true
+      if [ -r "$WORK_TMP/mounts.tmp" ]; then
+        while read -r m_dev m_dir _rest; do
+          if [ "$m_dev" = "/dev/block/$dm_dev" ] || [ "$m_dev" = "/dev/block/mapper/$dm_name" ]; then
+            bb_run umount "$m_dir" 2>/dev/null || true
+          fi
+        done < "$WORK_TMP/mounts.tmp"
+      fi
+    fi
+    unmap_dm_name "$dm_name" || true
+  done
+}
+
+format_userdata_clean() {
+  if [ "${ANI_DRY_RUN:-0}" = "1" ]; then
+    ui_print "  [DRY-RUN] Format Data (userdata & metadata)"
+    return 0
+  fi
+
+  # Attempt clean non-lazy unmount first; succeeds when ZIP is on OTG/SDCard/tmp
+  for mp in /sdcard /storage/emulated /data/media/0 /data/media /data /metadata; do
+    if grep -q " ${mp} " /proc/mounts 2>/dev/null; then
+      bb_run umount "$mp" 2>/dev/null || true
+    fi
+  done
+
+  if grep -q ' /data ' /proc/mounts 2>/dev/null; then
+    # /data is still held open (typically because $ZIPFILE is on /data/media/0).
+    # Never format userdata block device under a live mount or wipe /metadata keys.
+    ui_print "  ! /data is in use by installer ZIP; wiping /data contents (keeping /data/media)..."
+    for item in /data/* /data/.[!.]* /data/..?*; do
+      [ -e "$item" ] || continue
+      base_item="$(basename "$item")"
+      case "$base_item" in
+        media|lost+found|cache) continue ;;
+      esac
+      rm -rf "$item" 2>/dev/null || true
+    done
+    sync
+    ui_print "  -> Logical Clean Flash wipe completed."
+    return 0
+  fi
+
+  userdata_blk="$(resolve_block_node "userdata")"
+  metadata_blk="$(resolve_block_node "metadata")"
+  if [ ! -e "$userdata_blk" ]; then
+    ui_print "  ! Partition node missing: $userdata_blk"
+    return 1
+  fi
+
+  unmap_dm_slaves_of "$userdata_blk"
+  [ -e "$metadata_blk" ] && unmap_dm_slaves_of "$metadata_blk"
+
+  data_fs=""
+  for fstab_f in /etc/recovery.fstab /etc/fstab /vendor/etc/fstab.*; do
+    [ -r "$fstab_f" ] || continue
+    fs_found="$(bb_run awk '$1 !~ /^#/ && ($2 == "/data" || $1 ~ /\/userdata$/) { print $3; exit }' "$fstab_f" 2>/dev/null)"
+    if [ -n "$fs_found" ]; then
+      data_fs="$fs_found"
+      break
+    fi
+  done
+
+  ui_print "  -> Formatting userdata ($userdata_blk)..."
+  fmt_ok=0
+  if [ "$data_fs" = "ext4" ]; then
+    for mk in mke2fs mkfs.ext4; do
+      if command -v "$mk" >/dev/null 2>&1; then
+        "$mk" -t ext4 -F "$userdata_blk" >/dev/null 2>&1 && { fmt_ok=1; break; }
+        "$mk" -F "$userdata_blk" >/dev/null 2>&1 && { fmt_ok=1; break; }
+      fi
+    done
+  else
+    for mk in make_f2fs mkfs.f2fs; do
+      if command -v "$mk" >/dev/null 2>&1; then
+        "$mk" -f -O extra_attr,inode_checksum,sb_checksum,compression "$userdata_blk" >/dev/null 2>&1 && { fmt_ok=1; break; }
+        "$mk" -f "$userdata_blk" >/dev/null 2>&1 && { fmt_ok=1; break; }
+      fi
+    done
+    if [ "$fmt_ok" -eq 0 ]; then
+      for mk in mke2fs mkfs.ext4; do
+        if command -v "$mk" >/dev/null 2>&1; then
+          "$mk" -t ext4 -F "$userdata_blk" >/dev/null 2>&1 && { fmt_ok=1; break; }
+        fi
+      done
+    fi
+  fi
+
+  if [ "$fmt_ok" -eq 0 ]; then
+    ui_print "  ! Failed to format $userdata_blk (no working f2fs/ext4 formatter)"
+    return 1
+  fi
+
+  if [ -e "$metadata_blk" ] && ! grep -q ' /metadata ' /proc/mounts 2>/dev/null; then
+    ui_print "  -> Resetting metadata ($metadata_blk)..."
+    meta_ok=0
+    for mk in mke2fs mkfs.ext4; do
+      if command -v "$mk" >/dev/null 2>&1; then
+        "$mk" -t ext4 -F "$metadata_blk" >/dev/null 2>&1 && { meta_ok=1; break; }
+      fi
+    done
+    if [ "$meta_ok" -eq 0 ]; then
+      bb_run dd if=/dev/zero of="$metadata_blk" bs=1048576 count=16 conv=fsync 2>/dev/null || \
+        bb_run dd if=/dev/zero of="$metadata_blk" bs=1048576 count=16 2>/dev/null || true
+    fi
+  fi
+
+  sync
+  ui_print "  -> Format Data completed."
+  return 0
+}
+
+flash_ab_partition() {
+  zip_entry="$1"
+  base_part="$2"
+
+  if ! zip_has_entry "$zip_entry"; then
+    ui_print "  [SKIP] $zip_entry not present"
+    return 0
+  fi
+
+  flash_raw_partition "$zip_entry" "${base_part}_a" || return 1
+  flash_raw_partition "$zip_entry" "${base_part}_b" || return 1
+  return 0
+}
+
+flash_unsparse_partition() {
+  zip_entry="$1"
+  part_name="$2"
+  target_blk="$(resolve_block_node "$part_name")"
+
+  if ! zip_has_entry "$zip_entry"; then
+    ui_print "  [SKIP] $zip_entry not found in package"
+    return 0
+  fi
+
+  if [ "${ANI_DRY_RUN:-0}" = "1" ]; then
+    ui_print "  [DRY-RUN] unsparse $zip_entry -> $target_blk"
+    return 0
+  fi
+
+  if [ ! -e "$target_blk" ]; then
+    ui_print "  ! Partition node missing: $target_blk"
+    return 1
+  fi
+
+  mkdir -p "$WORK_TMP"
+  part_base="$(basename "$part_name")"
+  tmp_img="$WORK_TMP/${part_base}.img"
+  rm -f "$tmp_img"
+  ui_print "  -> Extracting $zip_entry..."
+  if ! bb_run unzip -p "$ZIPFILE" "$zip_entry" > "$tmp_img"; then
+    ui_print "  ! Failed extracting $zip_entry"
+    rm -f "$tmp_img"
+    return 1
+  fi
+
+  # Android sparse image magic: 3a ff 26 ed (little-endian 0xed26ff3a)
+  magic_hex="$(dd if="$tmp_img" bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+  if [ "$magic_hex" = "3aff26ed" ]; then
+    simg_bin=""
+    for cand in "$(command -v simg2img 2>/dev/null)" /sbin/simg2img /system/bin/simg2img /vendor/bin/simg2img; do
+      if [ -n "$cand" ] && [ -x "$cand" ]; then
+        simg_bin="$cand"
+        break
+      fi
+    done
+    if [ -z "$simg_bin" ]; then
+      ui_print "  ! Sparse image detected but simg2img not found"
+      rm -f "$tmp_img"
+      return 1
+    fi
+    ui_print "  -> Unsparsing $part_name via $simg_bin..."
+    "$simg_bin" "$tmp_img" "$target_blk" || {
+      ui_print "  ! simg2img failed for $part_name"
+      rm -f "$tmp_img"
+      return 1
+    }
+  else
+    ui_print "  -> Flashing raw $part_name..."
+    dd if="$tmp_img" of="$target_blk" bs=4194304 2>/dev/null || {
+      ui_print "  ! dd failed for $part_name"
+      rm -f "$tmp_img"
+      return 1
+    }
+  fi
+
+  rm -f "$tmp_img"
+  sync
+  if [ "$part_base" = "super" ]; then
+    remap_super_partitions "$target_blk"
+  fi
+  return 0
+}
+
+package_extract_file() {
+  zip_entry="$1"
+  target_path="$2"
+  prog_start="${3:-}"
+  prog_end="${4:-}"
+
+  if [ -z "$target_path" ]; then
+    ui_print "  ! package_extract_file: missing target path for $zip_entry"
+    return 1
+  fi
+
+  flash_raw_partition "$zip_entry" "$target_path" "$prog_start" "$prog_end"
+}
+
+package_unsparse_file() {
+  zip_entry="$1"
+  target_path="$2"
+
+  if [ -z "$target_path" ]; then
+    ui_print "  ! package_unsparse_file: missing target path for $zip_entry"
+    return 1
+  fi
+
+  flash_unsparse_partition "$zip_entry" "$target_path"
+}
+
+set_active_boot_slot() {
+  slot_num="${1:-0}"
+  if [ "${ANI_DRY_RUN:-0}" = "1" ]; then
+    ui_print "  [DRY-RUN] bootctl set-active-boot-slot $slot_num"
+    return 0
+  fi
+  if [ -x /system/bin/bootctl ]; then
+    /system/bin/bootctl set-active-boot-slot "$slot_num" >/dev/null 2>&1 || true
+  elif command -v bootctl >/dev/null 2>&1; then
+    bootctl set-active-boot-slot "$slot_num" >/dev/null 2>&1 || true
+  else
+    ui_print "  ! Warning: bootctl not found, skipping set-active-boot-slot"
+  fi
+}
+
+flash_anykernel3_zip() {
+  ak3_entry="$1"
+  ak3_dir="$WORK_TMP/ak3"
+  ak3_zip="$WORK_TMP/ak3_pkg.zip"
+  ak3_wrap="$WORK_TMP/ak3_wrap"
+
+  if [ -z "$ak3_entry" ] || ! zip_has_entry "$ak3_entry"; then
+    ui_print "  ! Selected AnyKernel3 package not found: ${ak3_entry:-<none>}"
+    return 1
+  fi
+
+  if [ "${ANI_DRY_RUN:-0}" = "1" ]; then
+    ui_print "  [DRY-RUN] Execute AnyKernel3 package: $ak3_entry (slot=${AK3_FORCE_SLOT:-auto})"
+    return 0
+  fi
+
+  rm -rf "$ak3_dir" "$ak3_zip" "$ak3_wrap"
+  mkdir -p "$ak3_dir"
+  ui_print "  -> Extracting AnyKernel3: $ak3_entry"
+  bb_run unzip -p "$ZIPFILE" "$ak3_entry" > "$ak3_zip" || return 1
+  bb_run unzip -o "$ak3_zip" "META-INF/com/google/android/update-binary" -d "$ak3_dir" >/dev/null 2>&1
+
+  ak3_bin="$ak3_dir/META-INF/com/google/android/update-binary"
+  if [ ! -f "$ak3_bin" ]; then
+    ui_print "  ! AnyKernel3 update-binary missing inside $ak3_entry"
+    rm -rf "$ak3_dir" "$ak3_zip"
+    return 1
+  fi
+
+  chmod 755 "$ak3_bin"
+  ak3_path="$PATH"
+  if [ -n "${AK3_FORCE_SLOT:-}" ]; then
+    real_getprop="$(command -v getprop 2>/dev/null || printf '%s' /system/bin/getprop)"
+    force_slot_plain="${AK3_FORCE_SLOT#_}"
+    mkdir -p "$ak3_wrap"
+    cat > "$ak3_wrap/getprop" <<EOF
+#!/sbin/sh
+case "\$1" in
+  ro.boot.slot_suffix) printf '%s\n' "${AK3_FORCE_SLOT}"; exit 0 ;;
+  ro.boot.slot) printf '%s\n' "${force_slot_plain}"; exit 0 ;;
+esac
+exec "${real_getprop}" "\$@"
+EOF
+    chmod 755 "$ak3_wrap/getprop"
+    ak3_path="$ak3_wrap:$PATH"
+    ui_print "  -> Running AnyKernel3 installer (target slot ${AK3_FORCE_SLOT})..."
+  else
+    ui_print "  -> Running AnyKernel3 installer..."
+  fi
+  PATH="$ak3_path" sh "$ak3_bin" "${API:-3}" "$OUTFD" "$ak3_zip"
+  ak3_rc=$?
+  rm -rf "$ak3_dir" "$ak3_zip" "$ak3_wrap"
+  if [ "$ak3_rc" -ne 0 ]; then
+    ui_print "  ! AnyKernel3 exited with code $ak3_rc"
+    return "$ak3_rc"
+  fi
+  return 0
+}
+
+flash_fw_dir() {
+  fw_dir="$1"
+  fw_parts="abl bluetooth devcfg dsp dtbo featenabler hyp imagefv keymaster modem qupfw rpm tz uefisecapp vbmeta vbmeta_system xbl xbl_config"
+
+  ui_print "Flashing firmware partitions ($fw_dir)..."
+  idx=0
+  total=18
+  for part in $fw_parts; do
+    idx=$((idx + 1))
+    flash_ab_partition "$fw_dir/${part}.img" "$part" || return 1
+    prog_pct=$((12 + (idx * 32) / total))
+    set_progress "0.$(printf '%02d' "$prog_pct")"
+  done
+  return 0
+}
+
+run_module_script() {
+  script_entry="$1"
+  script_local="$WORK_TMP/$(basename "$script_entry")"
+
+  if ! zip_has_entry "$script_entry"; then
+    ui_print "  ! Missing module script: $script_entry"
+    return 1
+  fi
+
+  mkdir -p "$WORK_TMP"
+  bb_run unzip -p "$ZIPFILE" "$script_entry" > "$script_local" || return 1
+  chmod 755 "$script_local"
+  . "$script_local"
+  return $?
+}
+
+rm -rf "$WORK_TMP"
+mkdir -p "$WORK_TMP"
+init_dd_flags
+
+# =========================================================================
+# Phase 0: Verify Environment & Selections
+# =========================================================================
+set_phase 0 "Verifying Device & Selections"
+set_progress 0.05
+
+DEV_PROP="$(getprop ro.product.device 2>/dev/null || /system/bin/getprop ro.product.device 2>/dev/null)"
+ui_print "Device: ${DEV_PROP:-unknown}"
+
+FW_SEL="$(read_prop "$AROMA_STATE/fw.prop" "selected.1")"
+case "$FW_SEL" in
+  2) FW_VARIANT="Topaz" ;;
+  *) FW_VARIANT="Tapas" ;;
+esac
+
+KERNEL_MODE="$(read_prop "$AROMA_STATE/kernel_choice.prop" "mode")"
+KERNEL_INDEX="$(read_prop "$AROMA_STATE/kernel_choice.prop" "index")"
+
+if [ -z "$KERNEL_MODE" ]; then
+  K_SEL="$(read_prop "$AROMA_STATE/kernel.prop" "selected.1")"
+  case "$K_SEL" in
+    2) KERNEL_MODE="noroot"; KERNEL_INDEX="1" ;;
+    3) KERNEL_MODE="withroot"; KERNEL_INDEX="1" ;;
+    *) KERNEL_MODE="default"; KERNEL_INDEX="1" ;;
+  esac
+fi
+KERNEL_INDEX="${KERNEL_INDEX:-1}"
+
+FLASH_MODE_SEL="$(read_prop "$AROMA_STATE/flash_mode.prop" "selected.1")"
+case "$FLASH_MODE_SEL" in
+  1) FLASH_MODE="clean" ;;
+  *) FLASH_MODE="dirty" ;;
+esac
+
+ui_print "Selected FW: $FW_VARIANT"
+ui_print "Selected Kernel: $KERNEL_MODE (#$KERNEL_INDEX)"
+ui_print "Selected Flash Mode: $FLASH_MODE"
+set_progress 0.10
+
+# =========================================================================
+# Phase 1: Flash Firmware (images/fw/<Variant>/flash_fw.sh)
+# =========================================================================
+set_phase 1 "Flashing Firmware ($FW_VARIANT)"
+run_module_script "images/fw/$FW_VARIANT/flash_fw.sh" || {
+  rm -rf "$WORK_TMP"
+  exit 1
+}
+set_progress 0.45
+
+# =========================================================================
+# Phase 2: Flash Kernel (images/kernel/flash_kernel.sh)
+# =========================================================================
+set_phase 2 "Flashing Kernel ($KERNEL_MODE)"
+run_module_script "images/kernel/flash_kernel.sh" || {
+  rm -rf "$WORK_TMP"
+  exit 1
+}
+set_progress 0.65
+
+# =========================================================================
+# Phase 3: Flash OS Partitions (images/OS/flash_os.sh)
+# =========================================================================
+set_phase 3 "Flashing OS (cust & super)"
+run_module_script "images/OS/flash_os.sh" || {
+  rm -rf "$WORK_TMP"
+  exit 1
+}
+set_progress 0.95
+
+# =========================================================================
+# Phase 4: Finalize Boot Slot & Wipe Cache Command
+# =========================================================================
+set_phase 4 "Finalizing Slot & Cache"
+ui_print "Setting active boot slot to 0 and cleaning cache..."
+
+set_active_boot_slot 0
+
+if [ "${ANI_DRY_RUN:-0}" = "1" ]; then
+  ui_print "  [DRY-RUN] Clear recovery command & openrecoveryscript files"
+else
+  rm -f /data/cache/command \
+        /cache/recovery/command \
+        /cache/recovery/openrecoveryscript \
+        /data/cache/recovery/command \
+        /data/cache/recovery/openrecoveryscript 2>/dev/null || true
+  sync
+fi
+
+set_progress 1.000000
+rm -rf "$WORK_TMP"
+ui_print "CKG-Installer completed successfully."
+exit 0

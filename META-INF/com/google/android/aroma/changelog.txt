@@ -1,0 +1,13 @@
+Rom Changelogs
+====================================
+- Hybrid installation
+- Included CKG-Installer
+- Fw included
+- Full Libperfmgr
+- Optimized blur
+- Sony Dolby
+- Cleaned up old configs etc.
+- rebase powerhint init
+- Fixup & Add more powerhint nodes
+- Add Dt2w app special to our my tree xD
+- Migrate to new blur engine

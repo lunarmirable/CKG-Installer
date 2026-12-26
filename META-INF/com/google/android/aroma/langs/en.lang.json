@@ -1,0 +1,55 @@
+{
+  "meta": {
+    "code": "en",
+    "name": "English",
+    "rtl": false
+  },
+  "strings": {
+    "common": {
+      "ok": "OK",
+      "next": "Next",
+      "back": "Back",
+      "cancel": "Cancel",
+      "close": "Close",
+      "yes": "Yes",
+      "no": "No"
+    },
+    "menu": {
+      "title": "Menu",
+      "about": "About",
+      "appearance": "Appearance",
+      "presets": "Presets",
+      "filemanager": "Filemanager (ANF)",
+      "quit": "Quit Installation"
+    },
+    "appearance": {
+      "title": "Appearance",
+      "theme": "Theme",
+      "accent": "Accent",
+      "icon_pack": "Icon Pack",
+      "font": "Font",
+      "transition": "Transition",
+      "ui_scale": "UI Scale (DPI)",
+      "font_size": "Font Size",
+      "brightness": "Brightness",
+      "haptics": "Haptics",
+      "rotation": "Rotation",
+      "language": "Language"
+    },
+    "preflight": {
+      "title": "Preflight & Safety Guard"
+    },
+    "settings": {
+      "title": "Settings",
+      "sec_appearance": "APPEARANCE",
+      "sec_tools": "TOOLS",
+      "sec_installer": "INSTALLER"
+    },
+    "install": {
+      "save_logs": "Save Logs",
+      "hide_log": "Hide Log",
+      "show_log": "Show Log",
+      "abort": "Abort"
+    }
+  }
+}

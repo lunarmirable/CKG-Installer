@@ -1,0 +1,9 @@
+# AROMA-Next-Installer (ANI) — Legacy Recovery Compatibility Stub
+# Actual installation logic lives in META-INF/com/google/android/update-binary-installer (POSIX shell).
+show_progress(0.100000, 0);
+ui_print("Flashing cust partition...");
+package_unsparse_file("images/OS/cust.img", "/dev/block/bootdevice/by-name/cust");
+
+show_progress(0.600000, 0);
+ui_print("Flashing super partition...");
+package_extract_file("images/OS/super.img", "/dev/block/bootdevice/by-name/super");

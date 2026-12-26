@@ -1,0 +1,213 @@
+#!/sbin/sh
+# AROMA-Next Installer - Universal Multi-Arch Recovery & Root-App Dispatcher
+# - Custom Recovery (BOOTMODE=0): Full 60-120Hz Touch GUI (arm64 / arm32)
+# - Booted Android  (BOOTMODE=1): Full 60-120Hz Touch GUI + AudioTrack via SurfaceControl
+#                                 (with automatic Volume Key Selector fallback on Android <10 / headless)
+# - Recovery Display Lock (EXIT 77): Automatic fallback to native Volume Key Selector
+#
+# Arguments: $1 = API version, $2 = OUTFD pipe fd, $3 = ZIP path
+
+OUTFD="$2"
+ZIPFILE="$3"
+
+ui_print() {
+  if [ -n "$OUTFD" ] && [ "$OUTFD" != "1" ] && [ -e "/proc/self/fd/$OUTFD" ]; then
+    printf 'ui_print %s\nui_print\n' "$1" > "/proc/self/fd/$OUTFD" 2>/dev/null && return 0
+  fi
+  echo "$1"
+}
+
+# Prevent DRM/KMS watchdog (default 1800ms) from firing during multi-GB super.img writes
+export AROMA_DRM_WATCHDOG_MS="${AROMA_DRM_WATCHDOG_MS:-0}"
+
+# Detect booted Android (Magisk / KernelSU / APatch app) vs Custom Recovery
+case "$BOOTMODE" in
+  true|1)  BOOTMODE=true ;;
+  false|0) BOOTMODE=false ;;
+  *)
+    if (ps -A 2>/dev/null || ps 2>/dev/null) | grep -qE "zygote|surfaceflinger" \
+       || [ -n "$(pidof zygote zygote64 surfaceflinger 2>/dev/null)" ]; then
+      BOOTMODE=true
+    else
+      BOOTMODE=false
+    fi
+    ;;
+esac
+export BOOTMODE
+
+ARCH="$(uname -m)"
+TMPDIR="/tmp/aroma-next"
+if [ "$BOOTMODE" = "true" ]; then
+  if [ -d /data/local/tmp ] && [ -w /data/local/tmp ]; then
+    TMPDIR="/data/local/tmp/aroma-next-$$"
+  else
+    TMPDIR="/dev/tmp/aroma-next-$$"
+  fi
+fi
+rm -rf "$TMPDIR"
+mkdir -p "$TMPDIR"
+chcon u:object_r:system_file:s0 "$TMPDIR" 2>/dev/null || true
+
+extract_ani_busybox() {
+  local bb_candidates c bb_dir="$TMPDIR/ani_bin"
+  case "$ARCH" in
+    aarch64|arm64*)
+      bb_candidates="META-INF/com/google/android/bin/busybox-arm64 META-INF/com/google/android/bin/busybox-arm32"
+      ;;
+    armv7*|armv8*|arm*)
+      bb_candidates="META-INF/com/google/android/bin/busybox-arm32"
+      ;;
+    x86_64|amd64)
+      bb_candidates="META-INF/com/google/android/bin/busybox-x86_64"
+      ;;
+    *)
+      bb_candidates=""
+      ;;
+  esac
+  for c in $bb_candidates; do
+    unzip -o "$ZIPFILE" "$c" -d "$TMPDIR" >/dev/null 2>&1
+    if [ -f "$TMPDIR/$c" ]; then
+      mkdir -p "$bb_dir"
+      mv -f "$TMPDIR/$c" "$bb_dir/busybox"
+      chmod 755 "$bb_dir/busybox"
+      chcon u:object_r:system_file:s0 "$bb_dir/busybox" 2>/dev/null || true
+      # Override recovery's /system/bin/unzip (ziptool buffers multi-GB ZIP64 entries in RAM and OOMs)
+      ln -sf "$bb_dir/busybox" "$bb_dir/unzip" 2>/dev/null || {
+        printf '#!/sbin/sh\nexec "%s" unzip "$@"\n' "$bb_dir/busybox" > "$bb_dir/unzip"
+        chmod 755 "$bb_dir/unzip"
+      }
+      export ANI_BUSYBOX="$bb_dir/busybox"
+      export ANI_BIN_DIR="$bb_dir"
+      export PATH="$bb_dir:$PATH"
+      break
+    fi
+  done
+}
+extract_ani_busybox
+
+extract_aroma_bin() {
+  local candidates c
+  case "$ARCH" in
+    aarch64|arm64*)
+      candidates="META-INF/com/google/android/bin/aroma_installer-arm64 META-INF/com/google/android/bin/aroma_installer-arm32 META-INF/com/google/android/aroma_installer"
+      ;;
+    armv7*|armv8*|arm*)
+      candidates="META-INF/com/google/android/bin/aroma_installer-arm32 META-INF/com/google/android/aroma_installer"
+      ;;
+    x86_64|amd64)
+      candidates="META-INF/com/google/android/bin/aroma_installer-x86_64 META-INF/com/google/android/aroma_installer"
+      ;;
+    *)
+      candidates="META-INF/com/google/android/aroma_installer"
+      ;;
+  esac
+  BIN_PATH=""
+  for c in $candidates; do
+    unzip -o "$ZIPFILE" "$c" -d "$TMPDIR" >/dev/null 2>&1
+    if [ -f "$TMPDIR/$c" ]; then
+      BIN_PATH="$TMPDIR/$c"
+      chmod 755 "$BIN_PATH"
+      chcon u:object_r:system_file:s0 "$BIN_PATH" 2>/dev/null || true
+      break
+    fi
+  done
+}
+
+run_fallback_installer() {
+  unzip -o "$ZIPFILE" "META-INF/com/google/android/magisk-installer" -d "$TMPDIR" >/dev/null 2>&1
+  if [ -f "$TMPDIR/META-INF/com/google/android/magisk-installer" ]; then
+    chmod 755 "$TMPDIR/META-INF/com/google/android/magisk-installer"
+    exec sh "$TMPDIR/META-INF/com/google/android/magisk-installer" "$1" "$2" "$3"
+  fi
+  unzip -o "$ZIPFILE" "META-INF/com/google/android/update-binary-installer" -d "$TMPDIR" >/dev/null 2>&1
+  if [ -f "$TMPDIR/META-INF/com/google/android/update-binary-installer" ]; then
+    chmod 755 "$TMPDIR/META-INF/com/google/android/update-binary-installer"
+    "$TMPDIR/META-INF/com/google/android/update-binary-installer" "$1" "$2" "$3"
+    FB_RC=$?
+    if [ "$FB_RC" -ne 0 ]; then
+      ui_print "! Legacy update-binary-installer exited with status $FB_RC."
+    fi
+    rm -rf "$TMPDIR" 2>/dev/null || true
+    exit "$FB_RC"
+  fi
+  if [ -f /data/adb/magisk/util_functions.sh ]; then
+    export OUTFD ZIPFILE BOOTMODE
+    . /data/adb/magisk/util_functions.sh
+    install_module
+    RC=$?
+    rm -rf "$TMPDIR" 2>/dev/null || true
+    exit "$RC"
+  fi
+  ui_print "! No fallback installer found in archive."
+  rm -rf "$TMPDIR" 2>/dev/null || true
+  exit 1
+}
+
+# Booted Android (BOOTMODE=1):
+# - Magisk / KernelSU / APatch modules (with magisk-installer / customize.sh):
+#   hand off to magisk-installer -> customize.sh -> aroma_run_config_if_needed (Android Touch GUI + AudioTrack!)
+# - Standalone / Recovery-style ZIPs (Demo, Filemanager, AnyKernel3, Root-AIO, DFE-RO2RW):
+#   launch aroma_installer directly with --android-gui (full Touch GUI + AudioTrack, VolKey fallback)!
+if [ "$BOOTMODE" = "true" ]; then
+  ui_print "- AROMA-Next: Booted Android detected (BOOTMODE=1)"
+  unzip -o "$ZIPFILE" "META-INF/com/google/android/magisk-installer" -d "$TMPDIR" >/dev/null 2>&1
+  if [ -f "$TMPDIR/META-INF/com/google/android/magisk-installer" ]; then
+    ui_print "- Launching AROMA-Next Android Touch GUI (with VolKey fallback)..."
+    chmod 755 "$TMPDIR/META-INF/com/google/android/magisk-installer"
+    exec sh "$TMPDIR/META-INF/com/google/android/magisk-installer" "$1" "$2" "$3"
+  fi
+  extract_aroma_bin
+  if [ -n "$BIN_PATH" ] && [ -x "$BIN_PATH" ]; then
+    ui_print "- Launching AROMA-Next Android Touch GUI (SurfaceControl + AudioTrack)..."
+    "$BIN_PATH" --android-gui "$1" "$2" "$3"
+    RC=$?
+    rm -rf "$TMPDIR" 2>/dev/null || true
+    exit "$RC"
+  fi
+  run_fallback_installer "$1" "$2" "$3"
+fi
+
+# Custom Recovery (BOOTMODE=0): Check for pending Android -> Recovery Handover preset first
+extract_aroma_bin
+
+if [ -z "$BIN_PATH" ] || [ ! -x "$BIN_PATH" ]; then
+  ui_print "! No compatible AROMA-Next binary for arch: $ARCH"
+  run_fallback_installer "$1" "$2" "$3"
+fi
+
+HANDOVER_PRESET=""
+for hp in \
+  /cache/recovery/ani_handover.anipreset \
+  /data/cache/recovery/ani_handover.anipreset \
+  /sdcard/ANI/.handover.anipreset \
+  /data/media/0/ANI/.handover.anipreset; do
+  if [ -f "$hp" ]; then
+    cp -f "$hp" "$TMPDIR/handover.anipreset" 2>/dev/null && HANDOVER_PRESET="$TMPDIR/handover.anipreset"
+    break
+  fi
+done
+
+if [ -n "$HANDOVER_PRESET" ] && [ -f "$HANDOVER_PRESET" ]; then
+  # Clear one-shot handover files immediately so a failed flash never loops
+  rm -f /cache/recovery/ani_handover.anipreset /data/cache/recovery/ani_handover.anipreset \
+        /sdcard/ANI/.handover.anipreset /data/media/0/ANI/.handover.anipreset 2>/dev/null || true
+  ui_print "- AROMA-Next: Recovery Handover detected!"
+  ui_print "- Replaying your Android Touch GUI selections automatically..."
+  "$BIN_PATH" --preset "$HANDOVER_PRESET" "$1" "$2" "$3"
+  RC=$?
+  rm -rf "$TMPDIR" /sdcard/ANI/.handover.zip /data/media/0/ANI/.handover.zip 2>/dev/null || true
+  exit "$RC"
+fi
+
+"$BIN_PATH" "$1" "$2" "$3"
+RC=$?
+
+if [ "$RC" -eq 77 ]; then
+  ui_print "! AROMA-Next: Display locked by recovery (DRM master / no fbdev)."
+  ui_print "- Switching to native AROMA-Next Volume Key Selector..."
+  "$BIN_PATH" --volkey "$1" "$2" "$3"
+  RC=$?
+fi
+
+rm -rf "$TMPDIR" 2>/dev/null || true
+exit "$RC"

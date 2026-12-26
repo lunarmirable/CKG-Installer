@@ -1,0 +1,229 @@
+﻿###
+# CKG-Installer (Base on ANI) — Unified Base Installer, ANF-Manager & Rescue Starter
+# Copyright (C) 2026 Bunni | Based on AROMA Installer (C) 2011-2013 amarullz | 2026 Miustone | 2026 Bunni
+###
+
+ini_set("rom_name",    "CKG-Installer");
+ini_set("rom_version", "ckg_26.12-RC7");
+ini_set("rom_author",  "Miustone and Bunni");
+ini_set("rom_device",  "Universal arm64/arm32");
+ini_set("rom_date",    "2026");
+
+#-- Disable audio / sound packs (recoveries without audio support)
+ini_set("sound",      "0");
+ini_set("sound_pack", "silent");
+
+#-- CKG-Splash
+splash(3000, "splash/CKG_Splash");
+#-- Default Font (Google Sans) & Modern AMOLED Theme
+fontresload("0", "ttf/GoogleSans-Regular.ttf;ttf/Roboto-Regular.ttf;", "12");
+fontresload("1", "ttf/GoogleSans-Regular.ttf;ttf/Roboto-Regular.ttf;", "14");
+theme("amoled");
+
+#-- Step 1: Welcome
+viewbox(
+    "CKG-Installer",
+    "<b>CKG-Installer (ANI)</b>  •  CKG_26.12-RC7\n\n" +
+#-- Change ROM information
+    "• <b>Rom Information (CKG-Target)</b>\n" +
+    "   |--ROM name: Project-Infinity X\n" +
+    "   |--Android Version: 17 SDK37\n" +
+    "   |--Version: v4.3-Unofficial\n" +
+    "   |--Device: Topaz/Tapas\n" +
+    "   |--Maintainer: Lyco-@Liieko\n" +
+    "   |--Build date: 21-12-2026\n" +
+    "   Donate: -----\n\n" +
+#-- CKG
+    "• <b>CKG Settings Hub (Top-Right Icon)</b>\n" +
+    "  Switch between 6 Themes (incl. IBM Carbon), Icon Packs, Fonts, Scale & Languages anytime.\n\n" +
+    "• <b>ANF Filemanager & Rescue Toolkit</b>\n" +
+    "  Manage Magisk / KernelSU / APatch modules, Bootloop-Saver & 1-Tap Boot Snapshot Rollback.",
+    "@welcome"
+);
+
+#-- Step 2: ChickenGang Hub
+gotolabel("hub");
+menubox(
+    "ChickenGang Hub",
+    "Choose an option below to launch the Setup Wizard or Rescue tools:",
+    "@apps",
+    "install_mode.prop",
+    "CKG Setup Wizard",     "Configure Firmware, Kernel, review Changelogs & install ROM",      "@install",
+    "Filemanager & Rescue", "Root Modules, Conflict Scanner, Bootloop-Saver & 1-Tap Rollback",  "@default",
+    "View Changelog",       "Read what is new in CKG-Installer V26.12-RC7",                     "@update"
+);
+
+if prop("install_mode.prop", "selected") == "2" then
+    filemanager();
+    goto("hub");
+endif;
+
+if prop("install_mode.prop", "selected") == "3" then
+    textbox(
+        "Changelog",
+        "CKG-Installer Release Notes",
+        "@update",
+        resread("changelog.txt")
+    );
+    goto("hub");
+endif;
+
+#-- =========================================================================
+#-- CKG Setup Wizard - Page 1: FW Selection
+#-- [GUIDE] To add or rename firmware variants, add/edit items below and
+#-- ensure matching folders exist under images/fw/<VariantName>/
+#-- =========================================================================
+selectbox(
+    "FW Selection",
+    "Select the firmware version for your device variant.",
+    "@apps",
+    "fw.prop",
+    "Firmware Variant", "", 2,
+    "Tapas-OS2.0.207", "Flash firmware images from images/fw/Tapas", 1,
+    "Topaz-OS2.0.206", "Flash firmware images from images/fw/Topaz", 0
+);
+
+#-- =========================================================================
+#-- CKG Setup Wizard - Page 2: Kernel Selection
+#-- [GUIDE] Single radio group (selected.1): Default is prioritized & selected
+#-- by default (index 1). Selecting any No Root or With Root package
+#-- automatically unselects all other options so only ONE AnyKernel3 can be picked.
+#-- To add more AnyKernel3 items:
+#--   1. Place .zip files in images/kernel/NoRoot/ or images/kernel/WithRoot/
+#--      (sorted A-Z = 1, 2, 3... within each folder).
+#--   2. Add item lines inside selectbox below (with flag 0) and add a matching
+#--      `if prop("kernel.prop", "selected.1") == "<N>"` block below for
+#--      kernel_choice.prop (mode=noroot/withroot, index=1/2/...) & kernel_label.
+#-- Note: boot.img (+ other .img in images/kernel/) is always flashed first.
+#-- =========================================================================
+selectbox(
+    "Kernel Selection",
+    "Select the kernel version you want to use",
+    "@personalize",
+    "kernel.prop",
+    "Default / Kernel Non Root / Kernel With Root", "", 2,
+    "Default (Stock Kernel)",          "Prioritized: Flash boot.img & stock kernel images (images/kernel/)", 1,
+    "EcstasyKernel-V1.2",  "EcstasyKernel-V1.2 is a Kernel Non Root",      0,
+    "Zepharo_R10","Zepharo_R10_2026-09-14 is a Non/Root kernel",    0
+);
+
+writetmpfile("kernel_choice.prop", "mode=default\nindex=1\n");
+setvar("kernel_label", "Default - Stock Kernel (images/kernel/boot.img)");
+
+if prop("kernel.prop", "selected.1") == "2" then
+    writetmpfile("kernel_choice.prop", "mode=noroot\nindex=1\n");
+    setvar("kernel_label", "EcstasyKernel-V1.2 (boot.img + EcstasyKernel-V1.2)");
+endif;
+if prop("kernel.prop", "selected.1") == "3" then
+    writetmpfile("kernel_choice.prop", "mode=withroot\nindex=1\n");
+    setvar("kernel_label", "Zepharo_R10 (boot.img + Zepharo_R10)");
+endif;
+
+#-- =========================================================================
+#-- CKG Setup Wizard - Page 3: View Changelog and License
+#-- Displays Changelog (top) and License (bottom) in one swipe-scrollable page
+#-- =========================================================================
+textbox(
+    "View changelog and license",
+    "Review the Changelog (top) and License (bottom) below:",
+    "@agreement",
+    "================= CHANGELOG =================\n\n" +
+    resread("changelog.txt") +
+    "\n\n================== LICENSE ==================\n\n" +
+    resread("license.txt")
+);
+
+#-- =========================================================================
+#-- CKG Setup Wizard - Page 4: Flash Mode & Confirm and Install
+#-- [GUIDE] Update FW label mapping below if you add extra FW variants.
+#-- =========================================================================
+selectbox(
+    "Confirm and Install - Flash Mode",
+    "Choose Clean Flash or Dirty Flash before confirming installation.",
+    "@install",
+    "flash_mode.prop",
+    "Flash Mode", "", 2,
+    "Clean Flash", "Format Data after flashing super.img (wipes user data & apps)", 0,
+    "Dirty Flash", "Keep existing user data & apps (no Format Data)", 1
+);
+
+setvar("flash_mode_label", "Dirty Flash (Keep existing data)");
+if prop("flash_mode.prop", "selected.1") == "1" then
+    setvar("flash_mode_label", "Clean Flash (Format Data after super.img)");
+endif;
+
+setvar("fw_label", "Tapas (images/fw/Tapas)");
+if prop("fw.prop", "selected.1") == "2" then
+    setvar("fw_label", "Topaz (images/fw/Topaz)");
+endif;
+
+setvar("confirm_summary",
+    "Selected Configuration Summary:\n" +
+    "--------------------------------------------------\n\n" +
+    "1. Firmware (FW Selection):\n" +
+    "   -> " + getvar("fw_label") + "\n\n" +
+    "2. Kernel (Kernel Selection):\n" +
+    "   -> " + getvar("kernel_label") + "\n\n" +
+    "3. OS Partitions:\n" +
+    "   -> cust.img + super.img (images/OS)\n\n" +
+    "4. Flash Mode:\n" +
+    "   -> " + getvar("flash_mode_label") + "\n\n" +
+    "5. Post-Flash Actions:\n" +
+    "   -> Set active boot slot 0 (bootctl)\n" +
+    "   -> Clear recovery auto-reboot scripts\n" +
+    "--------------------------------------------------\n\n" +
+    "Please tick the confirmation box below to start installation."
+);
+
+agreebox(
+    "Confirm and Install",
+    "Review your selected options before continuing:",
+    "@confirm",
+    getvar("confirm_summary"),
+    "Đã kiểm tra và sẵn sàng cài đặt",
+    "Vui lòng tích vào ô 'Đã kiểm tra và sẵn sàng cài đặt' để tiếp tục."
+);
+
+#-- =========================================================================
+#-- CKG Setup Wizard - Page 5: Installing (Built-in 5-Phase Installer UI)
+#-- =========================================================================
+ini_set("dry_run", "0");
+ini_set("text_next", "Next");
+install(
+    "Installing",
+    "Flashing selected Firmware, Kernel & OS...",
+    "@install",
+    "Installation finished cleanly."
+);
+
+setvar("completed_msg",
+    "<b>CKG-Installer</b> finished cleanly.\n\n" +
+    "Flash Mode: <b>Dirty Flash</b> (existing data preserved).\n\n" +
+    "Press <b>Finish</b> to return to Recovery."
+);
+if prop("flash_mode.prop", "selected.1") == "1" then
+    setvar("completed_msg",
+        "<b>CKG-Installer</b> finished cleanly.\n\n" +
+        "Flash Mode: <b>Clean Flash</b> (data formatted/wiped after super.img).\n\n" +
+        "Press <b>Finish</b> to return to Recovery."
+    );
+endif;
+
+ini_set("text_next", "Finish");
+viewbox(
+    "Completed",
+    getvar("completed_msg"),
+    "@info"
+);
+
+if confirm(
+    "CKG-Installer",
+    "The ROM flashing process is complete.\n" +
+    "Press \"Exit\" to return to the recovery menu.\n" +
+    "Alternatively, select \"Reboot to Recovery\" to perform a data format—a necessary step before booting into the system if you are performing a \"clean flash.\"",
+    "@info",
+    "Exit",
+    "Reboot to Recovery"
+) == "no" then
+    reboot("now", "recovery");
+endif;
