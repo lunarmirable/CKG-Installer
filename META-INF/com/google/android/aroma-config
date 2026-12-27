@@ -26,13 +26,13 @@ viewbox(
     "<b>CKG-Installer (ANI)</b>  •  CKG_26.12-RC7\n\n" +
 #-- Change ROM information
     "• <b>Rom Information (CKG-Target)</b>\n" +
-    "   |--ROM name: Project-Infinity X\n" +
-    "   |--Android Version: 17 SDK37\n" +
-    "   |--Version: v4.3-Unofficial\n" +
-    "   |--Device: Topaz/Tapas\n" +
-    "   |--Maintainer: Lyco-@Liieko\n" +
-    "   |--Build date: 21-12-2026\n" +
-    "   Donate: -----\n\n" +
+    "   |--ROM name: Unknow. \n" +
+    "   |--Android Version: Unknow. \n" +
+    "   |--Version: Unknow. \n" +
+    "   |--Device: Unknow. \n" +
+    "   |--Maintainer: Unknow. \n" +
+    "   |--Build date: Unknow. \n" +
+    "   Donate: Add link in here\n\n" +
 #-- CKG
     "• <b>CKG Settings Hub (Top-Right Icon)</b>\n" +
     "  Switch between 6 Themes (incl. IBM Carbon), Icon Packs, Fonts, Scale & Languages anytime.\n\n" +
