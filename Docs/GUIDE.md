@@ -1,14 +1,14 @@
 #                                              How to use CKG-Installer
-## Folder tree
+## 1. Directory tree
 ```text
 CKG-Installer-Stable-26122026.zip
 ├── images/
-│   ├── fw/
+│   ├── fw/                                   #Add or edit the firmware you want here
 │   │   ├── Tapas/
 │   │   │   └── flash_fw.sh
 │   │   └── Topaz/
 │   │       └── flash_fw.sh
-│   ├── kernel/
+│   ├── kernel/                               #Add or edit the kernel you want here
 │   │   ├── NoRoot/
 │   │   │   ├── EcstasyKernel-V1.2.zip
 │   │   │   └── README.txt
@@ -16,7 +16,7 @@ CKG-Installer-Stable-26122026.zip
 │   │   │   ├── README.txt
 │   │   │   └── Zepharo_R10.zip
 │   │   └── flash_kernel.sh
-│   └── OS/
+│   └── OS/                                   #Add the cust and super .img you want here
 │       └── flash_os.sh
 ├── META-INF/
 │   └── com/
@@ -46,3 +46,6 @@ CKG-Installer-Stable-26122026.zip
 ├── [Topaz]windows_install_and_format_data .bat
 └── customize.sh
 ```
+---
+
+# 2. Make it work
