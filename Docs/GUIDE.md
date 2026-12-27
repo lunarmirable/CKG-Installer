@@ -146,3 +146,4 @@ endif;
 ## 2.4 Place your Cust.img and Super.img in OS folder
  - Place the ``Cust.img`` and ``Super.img`` files into the ``/images/OS`` directory. Note that if the ``Cust.img`` file is missing, the installer will skip it and proceed to flash only the ``Super.img``; however, the ``Super.img`` file must be present—otherwise, you may encounter a bootloop or get stuck on the OEM logo.
 
+#End
